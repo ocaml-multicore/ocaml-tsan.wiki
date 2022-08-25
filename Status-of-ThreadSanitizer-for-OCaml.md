@@ -20,6 +20,8 @@ A data race is reported every time two memory accesses are made to overlapping m
 - there is no established happens-before relation between them.
 More information about TSan's algorithm on [their wiki](https://github.com/google/sanitizers/wiki/ThreadSanitizerAlgorithm).
 
+When a potential data race is detected, TSan prints a data race reports with the affected memory location, and two backtraces (one for each memory access). While the backtrace for the latest access is easy to obtain by the usual unwinding (like the debugger does), the backtrace of the previous access is not readily available. What TSan does is keeping a history of function entry and exit events for each thread, which allows to reconstruct past backtraces. This history is implemented as a large ring buffer, so stacktraces for events that are too far in the past are lost.
+
 The run-time library is reusable across different programming languages (C,C++,Go, ...).
 
 Status
@@ -44,8 +46,8 @@ Anmol's work has been taken up by Olivier (@OlivierNicole).
 As of now, memory accesses are properly instrumented and running with ThreadSanitizer already allows to detect data races. The observed slowdown is about 6-7x.
 
 Remaining pitfalls are:
-- Backtrace reporting is tricky to implement correctly as it relies on the compiler inserting calls to `__tsan_func_entry()` and `__tsan_func_exit` at the right places, which is hard to do in the presence of tail calls, exceptions and effects. For this reason, for the moment those calls are not emitted except in the C runtime. The consequence is that in data race reports, the second backtrace show (the “previous” backtrace) is incomplete (only shows C locations) and may be incorrect.
-- Some data race reports concern the runtime and not the responsability of the programmer. It is very hard to eliminate all the reports in the runtime (see [ocaml#11040](https://github.com/ocaml/ocaml/issues/11040)). For this reason, in the future we may want to silence these reports by default.
+- Backtrace reporting is tricky to implement correctly as it relies on the compiler inserting calls to `__tsan_func_entry()` and `__tsan_func_exit()` at the right places, which is hard to do in the presence of tail calls, exceptions and effects. We have implemented *ad hoc* calls to `__tsan_func_entry()` and `__tsan_func_exit()` upon exception raising/catching and effect performing/handling/resuming, so the backtraces should be correct. Currently, this stack trace reconstruction is only performed for OCaml stack frames, but not C frames. The consequence is that in data race reports, C frames will not be shown, whereas they will be visible in GDB. (This limitation is already present with good old exception backtraces in OCaml.) We may implement backtrace reconstruction for C frames in the future.
+- Some data race reports concern the runtime and are not the responsability of the programmer. It is very hard to eliminate all the reports in the runtime (see [ocaml#11040](https://github.com/ocaml/ocaml/issues/11040)). For this reason, in the future we may want to silence these reports by default.
 
 
 Work items
@@ -64,10 +66,10 @@ Work items
 
 - Anmol and Francois: In the OCaml run-time system values can change address which means that the run-time library looses track of any relations. If there is a race on such a value with two accesses happening before/after such an address change, this could mean that the race is not detected. This can be caused by a GC promotion from the minor to the major heap.
   - Sadiq: Since a global lock is taken during garbage collections, there should be no data race in this situation.
-  - For TSan to take it into account, however, we will need to selectively instrument the runtime.
 - Jan: What happens when a heap memory location is reclaimed and reused for a new value? Does this potentially cause false alarms?
   - Olivier: Not as long as TSan can establish a happens-before relation between accesses to the old value and accesses to the new value. For this we need to make sure that TSan considers collections as a synchronization event.
 - Instrumentation is based on `__tsan_func_entry` and `__tsan_func_exit`. Do tail-calls require special TSan treatment?
+  - Yes, definitely. In fact, that was where the majority of our effort was spent.
 - `Lazy` values gets special treatment in the compiler: they have internal state and are short-circuited once they have been forced. Do they need special TSan treatment?
 - TSan may report false positives when the synchronization falls outside the synchronization primitives that the race detector understands (see, e.g., ThreadSanitizer paper sec.6.4). We should therefore make sure that OCaml 5.0's most common synchronization primitives are understood.
   **Example:** TSan correctly reports no data race on this code:
@@ -120,10 +122,7 @@ Work items
 Caveats
 -------
 
-- A pure HB-based race-detector depends on scheduling and may thus miss races. For this reason TSan combines the two approaches.
-- TSan may still yield false alarms though, as some coordination using variables is not representable using only locksets and the HB-relation (sec.6.4 of WBIA'09 paper).
-- TSan investigates *a particular execution* and may also miss races - even using the combined mode.
-
+- TSan investigates *a particular execution* and therefore will not detect races in code paths that are not visited.
 
 Resources
 ---------
@@ -140,7 +139,7 @@ Resources
   - TSan Algorithm: https://github.com/google/sanitizers/wiki/ThreadSanitizerAlgorithm
 - Slides from GCC Cauldron 2012: https://gcc.gnu.org/wiki/cauldron2012?action=AttachFile&do=get&target=kcc.pdf
 - Papers
-  - Serebryany and Iskhodzhanov: *ThreadSanitizer – data race detection in practice*, WBIA'09 https://static.googleusercontent.com/media/research.google.com/en//pubs/archive/35604.pdf
+  - Serebryany and Iskhodzhanov: *ThreadSanitizer – data race detection in practice*, WBIA'09 <https://static.googleusercontent.com/media/research.google.com/en//pubs/archive/35604.pdf>. Note that the algorithm presented in this paper is not the one used in the new version of TSan.
   - Chabby and Ramanathan: *A Study of Real-World Data Races in Golang*, PLDI'22 https://arxiv.org/pdf/2204.00764.pdf
   - Ahmad et al.: *Kard: Lightweight Data Race Detection with Per-Thread
 Memory Protection*, ASPLOS'21 https://web.ics.purdue.edu/~ahmad37/papers/ahmad-kard.pdf
