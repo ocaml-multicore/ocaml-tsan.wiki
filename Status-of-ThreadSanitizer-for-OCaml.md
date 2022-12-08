@@ -41,23 +41,20 @@ Briefly, Anmol's prototype
   - immutable values (since they won't have races) or
   - initializing writes (since they are already protected by a barrier making sure they are visible to all threads)
 
-Anmol's work has been taken up by Olivier (@OlivierNicole).
-
-As of now, memory accesses are properly instrumented and running with ThreadSanitizer already allows to detect data races. The observed slowdown is about 6-7x.
-
-Remaining pitfalls are:
-- Backtrace reporting is tricky to implement correctly as it relies on the compiler inserting calls to `__tsan_func_entry()` and `__tsan_func_exit()` at the right places, which is hard to do in the presence of tail calls, exceptions and effects. We have implemented *ad hoc* calls to `__tsan_func_entry()` and `__tsan_func_exit()` upon exception raising/catching and effect performing/handling/resuming, so the backtraces should be correct. Currently, this stack trace reconstruction is only performed for OCaml stack frames, but not C frames. The consequence is that in data race reports, C frames will not be shown, whereas they will be visible in GDB. (This limitation is already present with good old exception backtraces in OCaml.) We may implement backtrace reconstruction for C frames in the future.
+Anmol's work has been taken up by Olivier (@OlivierNicole) and Fabrice (@fabbing). The added work consisted, among other tasks, in:
+- Report backtrace correctly. This was tricky to implement as it relies on the compiler inserting calls to `__tsan_func_entry()` and `__tsan_func_exit()` at the right places, which is hard to do in the presence of tail calls, exceptions and effects. We have implemented *ad hoc* calls to `__tsan_func_entry()` and `__tsan_func_exit()` upon exception raising/catching and effect performing/handling/resuming, so the backtraces should be correct. This stack trace reconstruction is performed for both OCaml stack frames and C frames. For OCaml frames 
 - Some data race reports concern the runtime and are not the responsability of the programmer. It is very hard to eliminate all the reports in the runtime (see [ocaml#11040](https://github.com/ocaml/ocaml/issues/11040)). For this reason, in the future we may want to silence these reports by default.
 
+As of now, memory accesses are properly instrumented and running with ThreadSanitizer already allows to detect data races. The observed slowdown is about 7-13x.
 
-Work items
-----------
+Status of the work items
+------------------------
 
 - Get TSan running smoothly for pure OCaml code :heavy_check_mark: 
 - Instrumentation of atomic variables :heavy_check_mark: 
 - Address and/or decide on the below challenges
-- Measure overhead of approach. We expect the overhead to be significantly lower than, e.g., Go or C/C++ where mutability is the default. :heavy_check_mark: *(Overhead has been evaluated to roughly 6-7x.*)
-- Test approach on larger code bases (**in progress**)
+- Measure overhead of approach. We expect the overhead to be significantly lower than, e.g., Go or C/C++ where mutability is the default. :heavy_check_mark: *(Overhead has been evaluated to roughly 7-13x.*)
+- Test approach on larger code bases :heavy_check_mark: 
 - Extend to support TSan-instrumented C-code called through the FFI :heavy_check_mark: *(Works pretty much out of the box)*
 - Extend with a suppression mechanism that disables tracking or silences warnings for selected parts of the code (similar to the C TSan)
 - Extend to bytecode interpreter (not a priority ATM)
@@ -71,53 +68,7 @@ Work items
 - Instrumentation is based on `__tsan_func_entry` and `__tsan_func_exit`. Do tail-calls require special TSan treatment?
   - Yes, definitely. In fact, that was where the majority of our effort was spent.
 - `Lazy` values gets special treatment in the compiler: they have internal state and are short-circuited once they have been forced. Do they need special TSan treatment?
-- TSan may report false positives when the synchronization falls outside the synchronization primitives that the race detector understands (see, e.g., ThreadSanitizer paper sec.6.4). We should therefore make sure that OCaml 5.0's most common synchronization primitives are understood.
-  **Example:** TSan correctly reports no data race on this code:
-  ```ocaml
-  type t = { mutable x : int }
-
-  let v = { x = 0 }
-
-  let sem = Semaphore.Binary.make false
-
-  let _ =
-    let t1 = Domain.spawn (fun () ->
-      v.x <- 10;
-      Semaphore.Binary.release sem;
-      Unix.sleep 1)
-    in
-    let t2 =
-      Domain.spawn (fun () ->
-          (*Semaphore.Binary.acquire sem;*)
-          ignore (Sys.opaque_identity v.x);
-          Unix.sleep 1)
-    in
-    ignore @@ List.map Domain.join [t1; t2]
-  ```
-  but incorrectly reports one on the same code, synchronized using an atomic boolean:
-  ```ocaml
-  type t = { mutable x : int }
-
-  let v = { x = 0 }
-
-  let v_modified = Atomic.make false
-
-  let _ =
-    let t1 = Domain.spawn (fun () ->
-      v.x <- 10;
-      Atomic.set v_modified true;
-      Unix.sleep 1)
-    in
-    let t2 =
-      Domain.spawn (fun () ->
-          while not (Atomic.get v_modified) do () done;
-          ignore (Sys.opaque_identity v.x);
-          Unix.sleep 1)
-    in
-
-    ignore @@ List.map Domain.join [t1; t2]
-  ```
-  This is because to establish the happens-before relation between the write and read to `v`, one needs to observe that `v` is only read when `v` becomes true, which happens only after the write. But TSan instrumentation only knows about the memory locations, not about their contents nor about conditions in the program.
+  - The fact that the C runtime is instrumented should suffice to handle those.
 
 Caveats
 -------
